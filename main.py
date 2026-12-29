@@ -85,6 +85,7 @@ class AsciiBase:
     font: object
     base_ascii: object
     color_grid: object
+    brightness_grid: object
     image_rgb: object
 
 
@@ -133,6 +134,15 @@ def prepare_base(image_bgr, columns, font):
         interpolation=cv2.INTER_AREA
     )
 
+    # Plain photo brightness (without enhancement) keeps the real light
+    # direction for the eyelid shading.
+    photo_gray = cv2.resize(
+        gray,
+        (columns, rows),
+        interpolation=cv2.INTER_AREA
+    )
+    brightness_grid = photo_gray.astype(np.float32) / 255.0
+
     small_rgb = cv2.resize(
         image_rgb,
         (columns, rows),
@@ -167,6 +177,7 @@ def prepare_base(image_bgr, columns, font):
         font=font,
         base_ascii=base_ascii,
         color_grid=color_grid,
+        brightness_grid=brightness_grid,
         image_rgb=image_rgb,
     )
 
@@ -224,6 +235,9 @@ def make_ascii_frame(base, eye_geometry, level):
     chars = base.base_ascii.copy()
     colors = base.color_grid.copy()
 
+    # Slight warm tint for the lid skin.
+    warm = np.array([1.03, 0.99, 0.95], dtype=np.float32)
+
     for points in eye_geometry:
 
         left = points[0]
@@ -242,37 +256,213 @@ def make_ascii_frame(base, eye_geometry, level):
         start_x = max(0, int(np.ceil(left[0])))
         end_x = min(columns - 1, int(np.floor(right[0])))
 
-        for col in range(start_x, end_x + 1):
+        if end_x < start_x:
+            continue
 
-            top_y = np.interp(col, upper[:, 0], upper[:, 1])
-            bottom_y = np.interp(col, lower[:, 0], lower[:, 1])
+        span = max(1.0, float(right[0] - left[0]))
+
+        # Outer corner is the corner farther from the image centre.
+        image_center = columns / 2.0
+        if abs(left[0] - image_center) > abs(right[0] - image_center):
+            outer_x = float(left[0])
+        else:
+            outer_x = float(right[0])
+
+        seed = int(left[0] * 31 + left[1] * 17) & 0xFFFFFFFF
+
+        def lash_hash(col_value):
+            """Stable pseudo-random value, so frames repeat the same lashes."""
+            value = (
+                col_value * 374761393 + seed * 668265263
+            ) & 0xFFFFFFFF
+            value = (
+                (value ^ (value >> 13)) * 1274126177
+            ) & 0xFFFFFFFF
+            return (value ^ (value >> 16)) & 0xFFFFFFFF
+
+        # Fill a little past the eye opening to cover the dark eye ring.
+        fill_start = max(0, start_x - 2)
+        fill_end = min(columns - 1, end_x + 2)
+
+        for col in range(fill_start, fill_end + 1):
+
+            top_y = float(np.interp(col, upper[:, 0], upper[:, 1]))
+            bottom_y = float(np.interp(col, lower[:, 0], lower[:, 1]))
 
             if bottom_y < top_y:
                 top_y, bottom_y = bottom_y, top_y
 
-            lid_y = top_y + level * (bottom_y - top_y)
+            eye_height = max(1.0, bottom_y - top_y)
 
-            sample_row = int(np.clip(top_y - 2, 0, rows - 1))
+            # Horizontal position inside the eye, 0 at the left corner.
+            u = float(np.clip((col - left[0]) / span, 0.0, 1.0))
+            curve = math.sin(math.pi * u)
 
-            skin_color = colors[sample_row, col].copy()
-            skin_char = chars[sample_row, col]
+            # The lash line sags down in the middle when the lid closes.
+            lid_y = (
+                top_y
+                + level * (bottom_y - top_y)
+                + 0.12 * eye_height * level * curve
+            )
 
-            for row in range(
-                max(0, int(np.ceil(top_y))),
-                min(rows, int(np.floor(lid_y)) + 1)
-            ):
-                chars[row, col] = skin_char
-                colors[row, col] = skin_color
+            # Soft horizontal fade at the corners, with a small margin
+            # outside the opening so the dark eye ring gets covered.
+            edge_x = min(col - left[0], right[0] - col)
+            h_fade = float(np.clip((edge_x + 2.0) / 4.0, 0.0, 1.0))
+
+            # Source skin comes from the real upper lid, between the brow
+            # area and the open lash line.
+            band = min(top_y, 0.80 * eye_height)
+            src_top = top_y - band
+            src_bottom = min(rows - 1.0, top_y)
+
+            # Keep the original column data as the source, because the
+            # lid fill overwrites rows that it reads from.
+            src_colors = colors[:, col].astype(np.float32).copy()
+            src_chars = base.base_ascii[:, col].copy()
+
+            # Lift the copied lid skin so its brightness matches the cheek
+            # skin. The source band above the eye sits in brow and crease
+            # shadow, so it is darker than the face skin.
+            cheek_top = int(np.ceil(bottom_y)) + 3
+            cheek_bottom = min(rows, cheek_top + 4)
+
+            if cheek_top < rows:
+                cheek_samples = base.color_grid[
+                    cheek_top:cheek_bottom, col
+                ]
+            else:
+                fallback_row = int(np.clip(top_y - 2, 0, rows - 1))
+                cheek_samples = base.color_grid[
+                    fallback_row:fallback_row + 1, col
+                ]
+
+            cheek_brightness = float(
+                np.mean(np.median(cheek_samples, axis=0))
+            )
+
+            band_top = max(0, int(np.floor(src_top)))
+            band_bottom = min(rows, int(np.floor(src_bottom)) + 1)
+            band_brightness = float(
+                np.mean(src_colors[band_top:band_bottom])
+            )
+
+            if band_brightness > 1.0:
+                gain = cheek_brightness / band_brightness
+                gain = float(np.clip(gain, 0.80, 1.70)) * 1.03
+            else:
+                gain = 1.0
+
+            lid_span = max(1.0, lid_y - top_y)
+            first_row = max(0, int(np.ceil(top_y - 1.0)))
+            last_row = min(rows - 1, int(np.floor(lid_y)) + 1)
+
+            for row in range(first_row, last_row + 1):
+
+                # Soft fade on the top edge into the brow area.
+                v_fade = float(
+                    np.clip((row - (top_y - 1.0)) / 1.5, 0.0, 1.0)
+                )
+                alpha = h_fade * v_fade
+
+                if alpha < 0.05:
+                    continue
+
+                # s = 0 at the top of the opening, 1 at the lash line.
+                s = float(np.clip((row - top_y) / lid_span, 0.0, 1.0))
+                src = src_top + s * (src_bottom - src_top)
+                src = float(np.clip(src, 0.0, rows - 1.0))
+
+                r0 = int(np.floor(src))
+                r1 = min(rows - 1, r0 + 1)
+                f = src - r0
+
+                src_color = (
+                    src_colors[r0] * (1.0 - f) + src_colors[r1] * f
+                ) * gain * warm
+
+                # Blend the moved skin with the original pixel at soft edges.
+                original = colors[row, col].astype(np.float32)
+                cell_color = (
+                    original * (1.0 - alpha) + src_color * alpha
+                ).clip(0, 255).astype(np.uint8)
+
+                # Take the glyph from the moved skin row, so the lid keeps
+                # the photo texture and glyph density.
+                if alpha >= 0.5:
+                    chars[row, col] = src_chars[int(round(src))]
+
+                colors[row, col] = cell_color
 
             if level > 0.05:
 
+                lash_strength = float(
+                    np.clip((level - 0.30) / 0.40, 0.0, 1.0)
+                )
                 lid_row = int(round(lid_y))
 
-                if 0 <= lid_row < rows:
-                    chars[lid_row, col] = "_" if level > 0.85 else "-"
-                    colors[lid_row, col] = (
-                        skin_color.astype(np.float32) * 0.78
+                if lash_strength > 0.15 and 0 <= lid_row < rows:
+                    # Dark lash line that is thin at the corners and
+                    # thicker at the centre. Use the real dark lash tone
+                    # from the open upper lid.
+                    lash_src_row = int(
+                        np.clip(round(top_y), 0, rows - 1)
+                    )
+                    lash_base = src_colors[lash_src_row]
+                    lash_color = (
+                        lash_base * warm * 0.60
                     ).clip(0, 255).astype(np.uint8)
+
+                    taper = 0.40 + 0.60 * curve
+                    chars[lid_row, col] = (
+                        "_" if curve > 0.55 and lash_strength >= 0.9
+                        else "-"
+                    )
+                    colors[lid_row, col] = lash_color
+
+                    # Thicker centre on mostly-closed frames.
+                    if (
+                        lash_strength >= 0.8
+                        and curve > 0.65
+                        and lid_row - 1 >= 0
+                    ):
+                        chars[lid_row - 1, col] = "-"
+                        colors[lid_row - 1, col] = (
+                            lash_color.astype(np.float32) * 0.90
+                        ).clip(0, 255).astype(np.uint8)
+
+                    # Irregular lash ticks below the line, longer and more
+                    # often near the outer corner, almost none at corners.
+                    outer_factor = 1.0 - 0.5 * abs(col - outer_x) / span
+                    tick_chance = (20 + 35 * outer_factor) * taper
+
+                    if (
+                        lash_hash(col) % 100 < tick_chance
+                        and 0 <= lid_row + 1 < rows
+                    ):
+                        eye_center = (left[0] + right[0]) / 2.0
+
+                        if lash_strength < 0.5:
+                            tick = "'"
+                        elif col < eye_center:
+                            tick = "/"
+                        else:
+                            tick = "\\"
+
+                        chars[lid_row + 1, col] = tick
+                        colors[lid_row + 1, col] = (
+                            lash_color.astype(np.float32) * 0.90
+                        ).clip(0, 255).astype(np.uint8)
+
+                        if (
+                            lash_strength >= 1.0
+                            and outer_factor > 0.80
+                            and lid_row + 2 < rows
+                        ):
+                            chars[lid_row + 2, col] = "."
+                            colors[lid_row + 2, col] = (
+                                lash_color.astype(np.float32) * 0.75
+                            ).clip(0, 255).astype(np.uint8)
 
     return chars, colors
 
